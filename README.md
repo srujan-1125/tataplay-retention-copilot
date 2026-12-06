@@ -1,7 +1,7 @@
 # Tata Play Subscriber Retention & Support Copilot
 
 ## Overview
-Capstone project for Tata Play Subscriber Retention & Support Copilot. Currently implements **Part A (Data Foundation)** and **Part B (Churn Prediction You Can Trust)**; Parts C and D will be added subsequently.
+Capstone project for Tata Play Subscriber Retention & Support Copilot. Currently implements **Part A (Data Foundation)**, **Part B (Churn Prediction You Can Trust)**, and **Part C (Subscriber Segmentation & Revenue at Risk)**; Part D will be added subsequently.
 
 ## Reproduce
 1. Create and activate a virtual environment:
@@ -25,6 +25,10 @@ Capstone project for Tata Play Subscriber Retention & Support Copilot. Currently
 5. Run Part B (feature engineering, leakage experiment, model tuning, threshold selection, test scoring):
    ```bash
    python part_b.py
+   ```
+6. Run Part C (K-means clustering, collinearity/Ridge/Lasso spend models, stability experiment, revenue at risk):
+   ```bash
+   python part_c.py
    ```
 
 ## Part A
@@ -219,11 +223,96 @@ Capstone project for Tata Play Subscriber Retention & Support Copilot. Currently
 - **Persistence & scoring:** Saved the selected `RandomForest` pipeline to `outputs/churn_model.joblib` (verified reloaded `predict_proba` and thresholded predictions match the original test predictions identically) and wrote `outputs/test_scores.csv` (`480` rows with `subscriber_id`, `churn_probability`, `churned`).
 
 ## Part C
-_Not yet implemented._
+
+### 1. K-Means Clustering (`tenure_months`, `hours_watched_per_week`, `monthly_recharge_inr`)
+Standardised all `2,400` clean subscribers with `StandardScaler` and fit `KMeans(n_clusters=K, n_init=10, random_state=42)` for `K = 2..8`:
+
+| `K` | Inertia | Silhouette Score |
+| ---: | ---: | ---: |
+| 2 | 3,728.2 | 0.420 |
+| 3 | 2,813.0 | 0.346 |
+| 4 | 2,193.9 | 0.340 |
+| 5 | 1,781.1 | 0.343 |
+| 6 | 1,502.5 | 0.344 |
+| 7 | 1,292.8 | 0.364 |
+| 8 | 1,191.4 | 0.336 |
+
+- **Chosen `K = 4`:** The largest inertia drops occur from `K=2` to `K=3` (`-915.2`) and `K=3` to `K=4` (`-619.1`), after which the elbow flattens (`-412.8` at `K=5` and smaller thereafter), while `K=4` preserves clean business separation between high-spend, high-churn new, engaged mid-tier, and low-usage budget subscribers.
+- **Why `K=8` has lower inertia, `K=2` has the highest silhouette, and neither picks `K` alone:** Adding more centroids strictly shrinks within-cluster squared distances because points can always sit closer to 8 centres than 2, so inertia always decreases with `K`. Meanwhile, `K=2` achieves the highest silhouette (`0.420`) simply by splitting the data into two coarse halves (high-usage vs. low-usage), which hides distinct actionable sub-groups; therefore neither lowest inertia nor peak silhouette alone selects `K` without checking the elbow and business interpretability.
+
+### 2. Segment Profiles, Naming & Hand Assignment (`K = 4`)
+> Note: Cluster IDs (`0`–`3`) are arbitrary labels with no inherent order; segments are described using `churned` only after clustering, never during fitting.
+
+| `segment_id` | Segment Name | Size | Mean Tenure (mo) | Mean Hours/wk | Mean Recharge (INR) | Churn Rate | Recommended Action |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 2 | **Premium** | 480 | 34.20 | 33.64 | 942.32 | 10.62% | Priority support SLA & loyalty perks |
+| 3 | **At-Risk** | 784 | 6.32 | 14.85 | 513.51 | 32.78% | Proactive onboarding check-ins & retention offers |
+| 1 | **Loyal Engaged** | 543 | 34.16 | 22.24 | 559.73 | 13.44% | Cross-sell HD / add-on channel packs |
+| 0 | **Established Budget** | 593 | 23.58 | 7.08 | 301.33 | 22.43% | Auto-renew reminder & low-cost pack nudge |
+
+- **New subscriber assignment (`tenure_months = 4`, `hours_watched_per_week = 15`, `monthly_recharge_inr = 520`):**
+  - Scaled vector `z` via fitted `StandardScaler`: `[-1.2063, -0.3226, -0.1429]`.
+  - Euclidean distance to each centroid: segment `3` (**At-Risk**) = `0.1529`, segment `0` (**Established Budget**) = `1.7083`, segment `1` (**Loyal Engaged**) = `2.0937`, segment `2` (**Premium**) = `3.1170`.
+  - Nearest centroid by hand is **At-Risk** (`segment_id = 3`, distance `0.1529`), which agrees with `kmeans.predict(...) == 3`.
+- Saved all `2,400` rows to `outputs/segments.csv` (`subscriber_id`, `segment_id`, `segment_name`).
+
+### 3. Collinearity, Ridge & Lasso Spend Models, and Stability
+
+#### (a) Correlation Matrix (`hours_watched_per_week`, `hd_hours_per_week`, `sports_hours_per_week`, `channels_watched`)
+| Feature | `hours_watched_per_week` | `hd_hours_per_week` | `sports_hours_per_week` | `channels_watched` |
+| --- | ---: | ---: | ---: | ---: |
+| `hours_watched_per_week` | 1.000 | 0.979 | 0.947 | 0.938 |
+| `hd_hours_per_week` | 0.979 | 1.000 | 0.927 | 0.921 |
+| `sports_hours_per_week` | 0.947 | 0.927 | 1.000 | 0.891 |
+| `channels_watched` | 0.938 | 0.921 | 0.891 | 1.000 |
+
+- **Pairs with `|corr| > 0.9`:** `hours_watched_per_week`–`hd_hours_per_week` (`0.979`), `hours_watched_per_week`–`sports_hours_per_week` (`0.947`), `hours_watched_per_week`–`channels_watched` (`0.938`), `hd_hours_per_week`–`sports_hours_per_week` (`0.927`), and `hd_hours_per_week`–`channels_watched` (`0.921`). (`sports_hours_per_week`–`channels_watched` is `0.891`, below `0.9`.)
+
+#### (b) Spend Model (`churned == 0`; `1,508` train / `378` test rows)
+| Pipeline (`StandardScaler` + Model) | Best `alpha` | 5-Fold CV `R²` | Test `R²` | Test MAE (INR) | Test RMSE (INR) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `LinearRegression` | — | 0.9941 | 0.9930 | 20.16 | 24.70 |
+| `Ridge` | 0.01 | 0.9941 | 0.9930 | 20.16 | 24.70 |
+| `Lasso(max_iter=10000)` | 0.1 | 0.9941 | 0.9930 | 20.11 | 24.65 |
+
+#### (c) Lasso Feature Removal
+- **Coefficients shrunk to exactly zero (`alpha = 0.1`):** `tenure_months`, `hours_watched_per_week`, `channels_watched`.
+- **Why Lasso drops correlated, redundant features:** Under an L1 penalty, shrinking an extra feature's weight to zero reduces the penalty while its strongly correlated partners (`hd_hours_per_week` and `sports_hours_per_week`) already carry the shared viewing signal needed to explain `next_cycle_recharge_inr`. Since `hours_watched_per_week` and `channels_watched` add little unique signal beyond HD and sports hours (and `tenure_months` does not drive next-cycle spend), Lasso zeroes them out without hurting predictive `R²`.
+
+#### (d) Stability Experiment (5 × 80% Training Subsamples)
+- **Population standard deviation (`np.std(..., ddof=0)`) of standardised `hours_watched_per_week` coefficient:**
+  - `LinearRegression`: `1.95` (coefficients: `-5.731, -1.712, -4.839, -7.736, -4.733`)
+  - `Ridge(alpha=30)`: `0.90` (coefficients: `13.260, 15.554, 13.581, 13.024, 13.786`)
+- **What this implies:** With strong collinearity, unregularised linear regression can assign wildly varying—even negative—weights to individual correlated features across subsamples, whereas Ridge's L2 penalty stabilises the coefficient estimate; therefore individual OLS coefficients cannot be trusted as standalone causal effects when features are tightly correlated.
+
+### 4. Revenue at Risk & Retention Priority (`outputs/retention_priority.csv`)
+Scored all `480` Part B test subscribers using `best_ridge` (`alpha=0.01`) and ranked by `revenue_at_risk_inr = churn_probability × predicted_next_recharge_inr`:
+
+| `subscriber_id` | `churn_probability` | `predicted_next_recharge_inr` | `revenue_at_risk_inr` | `segment_name` | `churned` |
+| --- | ---: | ---: | ---: | --- | ---: |
+| TP00798 | 0.817617 | 973.55 | 795.99 | Premium | 1 |
+| TP02346 | 0.727023 | 1012.06 | 735.79 | Premium | 1 |
+| TP02228 | 0.582773 | 1194.10 | 695.89 | Premium | 1 |
+| TP00923 | 0.531902 | 1298.76 | 690.81 | Premium | 1 |
+| TP00986 | 0.704551 | 908.66 | 640.20 | At-Risk | 1 |
+| TP00453 | 0.575806 | 1037.07 | 597.15 | At-Risk | 1 |
+| TP00061 | 0.688686 | 866.39 | 596.67 | At-Risk | 1 |
+| TP01620 | 0.653276 | 893.39 | 583.63 | At-Risk | 1 |
+| TP00188 | 0.657227 | 784.09 | 515.33 | Loyal Engaged | 1 |
+| TP02317 | 0.442878 | 1116.04 | 494.27 | Premium | 1 |
+| TP01548 | 0.366243 | 1320.75 | 483.72 | Premium | 1 |
+| TP01015 | 0.402137 | 1195.13 | 480.61 | Premium | 0 |
+| TP00834 | 0.651290 | 726.82 | 473.37 | At-Risk | 1 |
+| TP00447 | 0.443485 | 1059.25 | 469.76 | At-Risk | 0 |
+| TP02113 | 0.745417 | 621.59 | 463.34 | Loyal Engaged | 1 |
+
+- **Top-15 total revenue at risk:** `INR 8,716.53`
+- **Actual churners in top 15:** `12` of `15` (`80.0%`, vs. `21.4%` base rate)
+- **Method note:** This priority list is built from test-set subscribers whose churn outcome is already known, so it illustrates the prioritisation method rather than serving as a forward-looking production evaluation.
 
 ## Part D
 _Not yet implemented._
 
 ## Limitations and Next Steps
-- Parts A (data foundation) and B (churn prediction, thresholding, and test scoring) are completed.
-- Next steps: implement Parts C and D to produce the remaining `outputs/*` deliverables.
+- Parts A (data foundation), B (churn prediction, thresholding, and test scoring), and C (K-means segmentation, spend regression, and revenue-at-risk prioritisation) are completed.
+- Next steps: implement Part D to produce the remaining `outputs/*` deliverables.
