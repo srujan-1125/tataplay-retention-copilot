@@ -1,7 +1,7 @@
 # Tata Play Subscriber Retention & Support Copilot
 
 ## Overview
-Capstone project for Tata Play Subscriber Retention & Support Copilot. Currently implements **Part A (Data Foundation)**, **Part B (Churn Prediction You Can Trust)**, and **Part C (Subscriber Segmentation & Revenue at Risk)**; Part D will be added subsequently.
+Capstone project for Tata Play Subscriber Retention & Support Copilot, covering **Part A (Data Foundation)**, **Part B (Churn Prediction You Can Trust)**, **Part C (Subscriber Segmentation & Revenue at Risk)**, and **Part D (Support Copilot: Prompts, Validation, Retrieval, Retention Briefs)**.
 
 ## Reproduce
 1. Create and activate a virtual environment:
@@ -29,6 +29,14 @@ Capstone project for Tata Play Subscriber Retention & Support Copilot. Currently
 6. Run Part C (K-means clustering, collinearity/Ridge/Lasso spend models, stability experiment, revenue at risk):
    ```bash
    python part_c.py
+   ```
+7. Run Part D Tasks 1–4 (LLM client demonstrations, ticket classification, Pydantic extraction, RAG evaluation):
+   ```bash
+   python part_d.py
+   ```
+8. Run Part D Task 5 (Retention Copilot brief generation for top-15 priority subscribers):
+   ```bash
+   python copilot.py
    ```
 
 ## Part A
@@ -311,8 +319,89 @@ Scored all `480` Part B test subscribers using `best_ridge` (`alpha=0.01`) and r
 - **Method note:** This priority list is built from test-set subscribers whose churn outcome is already known, so it illustrates the prioritisation method rather than serving as a forward-looking production evaluation.
 
 ## Part D
-_Not yet implemented._
+
+### 1. Reliable Chat API Client (`llm_client.py`)
+- **`call_llm(messages, temperature=0.0, max_tokens=300)`** builds `Authorization: Bearer ...` and `Content-Type: application/json` headers and sends `{"model": "openai/gpt-4o-mini", "messages": ..., "temperature": ..., "max_tokens": ...}` to `mock_llm.post(mock_llm.URL, ...)` by default.
+- Retries **only HTTP 429** up to `3` times with exponential backoff (`BASE_DELAY * 2**n` for `n = 0, 1, 2`, `BASE_DELAY = 0.05s`), raises a `RuntimeError` immediately without retrying on `400`, `401`, and `404`, returns text only on `200`, and prints a note when `finish_reason == "length"`.
+- **Live-mode configuration switch:** Setting `LLM_MODE=live` routes requests through `requests.post` against `LLM_URL` (defaulting to `mock_llm.URL`) using `OPENROUTER_API_KEY` or `OPENAI_API_KEY` read strictly from environment variables (no key is stored in code).
+
+| Demonstration (each preceded by `mock_llm.reset()`) | Observed Output |
+| --- | --- |
+| (a) Missing `Authorization` header / Wrong URL | HTTP `401` / HTTP `404` (non-retryable) |
+| (b) `max_tokens=3` | `finish_reason = 'length'`, truncated text `'I am'` |
+| (c) Statelessness: `"What is my name?"` alone vs. with `"My name is Asha."` + reply | `'I do not know your name.'` vs. `'Your name is Asha.'` |
+| (d) 30 simple calls in a loop | `3` rate-limited responses recovered, `33` `post` calls in total |
+
+### 2. Prompt Design & Few-Shot Classification (`outputs/ticket_classification.csv`)
+Built `prompt | lc_call_llm | StrOutputParser()` using `ChatPromptTemplate.from_messages` across the `146` readable tickets (excluding the 4 `"..."` tickets):
+
+| Prompt | Valid Labels | Correct vs `true_category` | Accuracy | Rate Limits Recovered |
+| --- | ---: | ---: | ---: | ---: |
+| Weak | 0 / 146 | 0 / 146 | 0.00% | 18 |
+| Strong Zero-Shot | 146 / 146 | 123 / 146 | 84.25% | 18 |
+| Few-Shot (13 examples) | 146 / 146 | 142 / 146 | 97.26% | 18 |
+
+- **Four tickets misclassified by few-shot (`MIXED` dual-intent tickets):**
+  - `T0041` (`true=plan_change`, `pred=billing`): `"Subscriber ID TP01253. My last recharge went through fine, now I want to move to the Premium plan."`
+  - `T0094` (`true=cancellation`, `pred=signal`): `"I want to cancel my subscription because the picture keeps freezing."`
+  - `T0110` (`true=signal`, `pred=cancellation`): `"Subscriber ID TP00447. I do not want to cancel, but there is no signal since last night."`
+  - `T0136` (`true=signal`, `pred=cancellation`): `"Subscriber ID TP02248. I do not want to cancel, but there is no signal since last night. Please help."`
+- **Common pattern & fix:** All four tickets mention two intents in the same message (such as a passing comment or negated intent alongside the real request), causing simple keyword/token weighting to fire on the secondary topic. Adding few-shot mixed-intent examples that explicitly contrast primary action vs. background/negated mentions—and instructing the model to classify by the subscriber's primary requested action—would resolve these four cases.
+- **Chain-of-thought trade-off:** Chain-of-thought prompting is worth its extra token cost on multi-step reasoning, arithmetic, or policy-rule deduction where intermediate steps prevent logic errors. Here, ticket triage is short single-label classification into four fixed categories, so a direct label instruction plus few-shot examples achieves `97.26%` accuracy without paying extra reasoning tokens.
+
+### 3. Validated Structured Extraction with Retry (`outputs/ticket_extractions.jsonl`)
+- **Pydantic validation demos (`TicketRecord`):**
+  - `urgency="3"` coerced to integer `3` (`int`).
+  - `urgency=9` raised `ValidationError` on field `urgency` (`less_than_equal`).
+  - `category="refund"` raised `ValidationError` on field `category` (`literal_error`).
+- **Full `150`-ticket extraction run (file order, max 2 retries with `VALIDATION ERROR:` feedback):**
+
+| Metric | Count |
+| --- | ---: |
+| Valid on attempt 1 | 118 |
+| Valid after 1 retry | 28 |
+| Recorded as `manual_review` (the 4 `"..."` tickets) | 4 |
+| Total first-attempt failures | 32 |
+| — Non-JSON replies (`12` chatty prose + `4` unreadable `"..."`) | 16 |
+| — Valid JSON breaking schema (`6` `urgency=7` + `10` invalid `category`) | 16 |
+| Rate-limited (`429`) responses recovered | 23 |
+| Valid records (`146`) with `wants_refund=True` | 31 |
+| Valid records (`146`) with `subscriber_id=None` | 75 |
+
+- **Production handling for `manual_review` tickets:** In production, `manual_review` tickets are routed to a human triage queue (or flagged for follow-up with the customer) rather than silently dropped or crashing the batch pipeline.
+
+### 4. Retrieval-Augmented Policy Assistant (`outputs/rag_eval.csv`)
+- **Embedding function used:** `chromadb.utils.embedding_functions.ONNXMiniLM_L6_V2()` (runs `all-MiniLM-L6-v2` locally via ONNX without PyTorch) with cosine distance (`hnsw:space: cosine`, `similarity = 1 - distance`).
+- **Chunk counts (`size=400, overlap=60`):** `13` total (`cancellation_policy.txt`: `2`, `plan_change_policy.txt`: `3`, `recharge_and_refund_policy.txt`: `3`, `retention_offers_policy.txt`: `3`, `technical_support_policy.txt`: `2`).
+- **Retrieval evaluation (`16` questions in `policy_eval.csv`):**
+  - Answerable (`12`): top-3 file hits `12/12`, top-1 file correct `12/12`, top-1 similarity range `0.334` to `0.637` (mean `0.514`).
+  - Unanswerable (`4`): top-1 similarities `0.069` (cricket world cup), `-0.047` (paneer butter masala), `0.295` (student discount), `0.304` (international roaming).
+  - Keyword baseline (`mock_llm.STOP` removed): `9/12` top-1 correct.
+- **Why semantic search beats keywords & closest unanswerable match:** Meaning-based embeddings match paraphrased user queries (e.g., *"top-up money"* vs. *"recharge amount"*, *"cheaper pack"* vs. *"downgrade"*) even when exact words do not overlap, whereas the keyword counter relies solely on literal word matches. The closest unanswerable question is `"Is international roaming available on the mobile app?"` (`0.304` similarity against `plan_change_policy.txt`) because `"mobile app"` and service-plan phrasing overlap with Tata Play's telecom/app terminology.
+- **Calibration & grounding:** Rejection threshold `0.319` (midpoint between `0.334` and `0.304`), leaving a thin margin of `0.030`. With this threshold and the grounded `POLICY ASSISTANT` prompt, `12/12` answerable questions contain the expected fact and `4/4` unanswerable questions return `"I don't have enough information to answer that."` without calling the model; without grounding (`"POLICY ASSISTANT. Answer the question."`), every question receives the same confident invented answer.
+- **Smaller-chunk comparison (`size=200, overlap=30`):** `25` chunks; the expected fact appears in top-3 chunks for `11/12` answerable questions, and `8/12` grounded answers contain the expected fact. Smaller chunks cut across multi-sentence conditions and separate the question's trigger terms from the corresponding policy numbers (e.g., days or INR amounts), so the retriever misses relevant spans or gives the generator incomplete context.
+
+### 5. The Retention Copilot (`copilot.py`, `outputs/retention_briefs.jsonl`)
+- Shared `build_subscriber_features` in `features.py` (imported by both `part_b.py` and `copilot.py`), reading subscriber and recharge history from `data/tataplay.db` via SQL, converting `None` to `NaN`, asserting re-scored probabilities match `outputs/retention_priority.csv` to 4 decimal places, and validating every `RetentionBrief` via Pydantic + consistency checks (`subscriber_id`, `risk_band`, and real policy filename).
+- **Counts across the `15` priority subscribers (`15/15` valid):**
+  - **`risk_band`:** `High`: `14`, `Medium`: `1` (`TP01015` sits at `0.4021 >= 0.40`, classifying as `High`).
+  - **`recommended_action`:**
+    - `"Offer a free add-on pack for 2 months."`: `6`
+    - `"Offer an auto-renew setup call and a 7 day grace extension."`: `4`
+    - `"Offer a loyalty discount of 15 percent on the next three recharges."`: `4`
+    - `"No retention offer applies; keep monitoring the account."`: `1`
+  - **`policy_source`:** `retention_offers_policy.txt`: `15`.
+
+| Condition | Expected Retention Action (`retention_offers_policy.txt`) | Observed Count |
+| --- | --- | ---: |
+| `risk_band == "High"` and `failed_recharges_6m >= 3` | Auto-renew setup call and 7 day grace extension | 4 |
+| `risk_band == "High"`, `failed_recharges_6m < 3`, `tenure_months >= 12` | Loyalty discount of 15% on next 3 recharges | 4 |
+| `risk_band == "High"`, `failed_recharges_6m < 3`, `tenure_months < 12` | Free add-on pack for 2 months | 6 |
+| `risk_band` is `Medium` or `Low` | No retention offer applies; keep monitoring | 1 |
 
 ## Limitations and Next Steps
-- Parts A (data foundation), B (churn prediction, thresholding, and test scoring), and C (K-means segmentation, spend regression, and revenue-at-risk prioritisation) are completed.
-- Next steps: implement Part D to produce the remaining `outputs/*` deliverables.
+- **Synthetic data:** All subscribers, recharges, tickets, and policies come from `generate_data.py`, so model behaviour reflects simulated rules rather than real customer noise and edge cases.
+- **Single observation window:** Features and churn outcomes come from one snapshot (`2026-03-31` predicting April 2026), without out-of-time multi-month backtesting.
+- **Offline deterministic mock LLM:** Part D runs against `mock_llm.py` instead of a live LLM endpoint; real API runs may show different failure modes, latencies, and phrasing variance (`LLM_MODE=live` is wired via environment variables for live testing).
+- **Retrospective priority list:** `outputs/retention_priority.csv` and `outputs/retention_briefs.jsonl` are built on Part B's held-out test subscribers whose churn labels are already known, illustrating the workflow rather than serving as a forward-looking live evaluation.
+- **Thin retrieval rejection margin:** The gap between the lowest answerable (`0.334`) and highest unanswerable (`0.304`) cosine similarity is only `0.030`, so borderline out-of-scope queries could flip across threshold with a different embedding model.

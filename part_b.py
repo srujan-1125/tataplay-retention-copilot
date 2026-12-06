@@ -20,25 +20,11 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
+from features import CAT_FEATURES, NUM_FEATURES, SNAPSHOT_DATE, build_subscriber_features
+
 CLEAN_DIR = os.path.join("data", "clean")
 OUT_DIR = "outputs"
-SNAPSHOT_DATE = pd.Timestamp("2026-03-31")
 
-NUM_FEATURES = [
-    "tenure_months",
-    "age",
-    "add_on_count",
-    "monthly_recharge_inr",
-    "hours_watched_per_week",
-    "hd_hours_per_week",
-    "sports_hours_per_week",
-    "channels_watched",
-    "support_calls_90d",
-    "n_success_6m",
-    "n_failed_6m",
-    "recency_days",
-]
-CAT_FEATURES = ["city", "plan_id", "payment_mode", "auto_renew"]
 LEAKAGE_FEATURES = ["closure_request_logged", "next_cycle_recharge_inr"]
 TARGET = "churned"
 
@@ -66,24 +52,7 @@ def build_modelling_table() -> pd.DataFrame:
     """Task 2a: Join recharge features as of 2026-03-31 onto clean subscribers."""
     subs = pd.read_csv(os.path.join(CLEAN_DIR, "subscribers.csv"))
     rech = pd.read_csv(os.path.join(CLEAN_DIR, "recharges.csv"))
-    rech["recharge_date"] = pd.to_datetime(rech["recharge_date"])
-    rech = rech.loc[rech["recharge_date"] <= SNAPSHOT_DATE].copy()
-
-    success = rech.loc[rech["status"] == "success"]
-    failed = rech.loc[rech["status"] == "failed"]
-
-    n_success = success.groupby("subscriber_id").size().rename("n_success_6m")
-    n_failed = failed.groupby("subscriber_id").size().rename("n_failed_6m")
-    last_success = success.groupby("subscriber_id")["recharge_date"].max()
-    recency = (SNAPSHOT_DATE - last_success).dt.days.rename("recency_days")
-
-    df = subs.merge(n_success, on="subscriber_id", how="left")
-    df = df.merge(n_failed, on="subscriber_id", how="left")
-    df = df.merge(recency, on="subscriber_id", how="left")
-
-    df["n_success_6m"] = df["n_success_6m"].fillna(0).astype(int)
-    df["n_failed_6m"] = df["n_failed_6m"].fillna(0).astype(int)
-    return df
+    return build_subscriber_features(subs, rech, SNAPSHOT_DATE)
 
 
 def eval_threshold(y_true: pd.Series, probs: np.ndarray, threshold: float) -> dict:
